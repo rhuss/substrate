@@ -80,7 +80,7 @@ Still required, and why:
 | `ko` | building and publishing images (`ko resolve` only); not used with `--image-repo` |
 | `go` | locating the pinned `ko` tool, exactly as `hack/run-tool.sh` does; not used with `--image-repo` |
 | `git` | the `git describe` version stamp passed to ko; not used with `--image-repo` |
-| `docker` | the kind CSI setup (`docker exec` into the node), staging microVM assets into Kind's `rustfs`, and the claude-code-multiplex workload build |
+| `docker` (or `podman` with `ATE_CONTAINER_ENGINE=podman`) | the Kind preflight, the kind CSI setup (`exec` into the node), staging microVM assets into Kind's `rustfs`, and the Dockerfile image builds (`envoy-dataplane`, the claude-code-multiplex workload) |
 | `gcloud` | GKE `get-credentials` (when `PROJECT_ID` is set and no context was given) and `gcloud storage` when staging microVM assets on GKE |
 | `bash` | sourcing `.ate-dev-env.sh` |
 

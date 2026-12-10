@@ -84,7 +84,8 @@ install gVisor only.
 
 `REPO` has to hold every image the install deploys, all under `TAG`, including
 `envoy-dataplane`, which a build from source builds from a Dockerfile with
-`docker buildx` (so that build needs `docker` as well as `ko`). An install that
+`docker buildx`, or `podman build` with `ATE_CONTAINER_ENGINE=podman` (so that
+build needs that engine as well as `ko`). An install that
 needs an image `REPO` lacks fails naming it.
 
 The images a release publishes to `ghcr.io/agent-substrate/substrate`, with

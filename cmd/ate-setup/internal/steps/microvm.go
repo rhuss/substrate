@@ -39,6 +39,7 @@ import (
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
+	"go.ate.dev/substrate/cmd/ate-setup/internal/engine"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/kube"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/log"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/render"
@@ -70,7 +71,7 @@ const (
 	microvmSandboxConfigName     = "microvm"
 
 	// Keep in sync with manifests/ate-install/kind/rustfs.yaml.
-	rustfsAWSCLIImage = "amazon/aws-cli:2.38.5@sha256:c8156a0e74e13929a42d7e60f0d4e14e7d28d980cd21822505d4bff80e5460c1"
+	rustfsAWSCLIImage = "docker.io/amazon/aws-cli:2.38.5@sha256:c8156a0e74e13929a42d7e60f0d4e14e7d28d980cd21822505d4bff80e5460c1"
 
 	kataSharePrefix      = "opt/kata/share/kata-containers/"
 	kataKernelSymlink    = "opt/kata/share/kata-containers/vmlinux.container"
@@ -277,8 +278,12 @@ func (e *Env) checkMicroVMDeps() (string, error) {
 		return "", err
 	}
 	if e.Cfg.Kind {
-		if _, err := exec.LookPath("docker"); err != nil {
-			return "", fmt.Errorf("'docker' is required to run the S3 client but was not found in PATH: %w", err)
+		engineName, err := engine.Name()
+		if err != nil {
+			return "", err
+		}
+		if _, err := exec.LookPath(engineName); err != nil {
+			return "", fmt.Errorf("'%s' is required to run the S3 client but was not found in PATH: %w", engineName, err)
 		}
 	} else {
 		if _, err := exec.LookPath("gcloud"); err != nil {
@@ -677,6 +682,10 @@ func (e *Env) stageMicroVMAssetsToRustfs(ctx context.Context, bucket string, dig
 		return fmt.Errorf("service %s/rustfs has no ClusterIP", ns)
 	}
 	endpoint := "http://" + net.JoinHostPort(svc.Spec.ClusterIP, "9000")
+	engineName, err := engine.Name()
+	if err != nil {
+		return err
+	}
 
 	// Credentials and region are fixed in manifests/ate-install/kind/rustfs.yaml.
 	awsCLIArgs := func(args ...string) []string {
@@ -691,13 +700,13 @@ func (e *Env) stageMicroVMAssetsToRustfs(ctx context.Context, bucket string, dig
 		}, args...)
 	}
 	awsCLI := func(stdin io.Reader, args ...string) error {
-		return e.runCmd(ctx, stdin, "docker", awsCLIArgs(args...)...)
+		return e.runCmd(ctx, stdin, engineName, awsCLIArgs(args...)...)
 	}
 
 	// rustfs-bucket-init creates only defaultKindMicroVMBucket. Run head-bucket
 	// via runCmdOutput so an expected 404 miss does not print to stderr.
 	if bucket != defaultKindMicroVMBucket {
-		if _, err := e.runCmdOutput(ctx, "docker", awsCLIArgs("s3api", "head-bucket", "--bucket", bucket)...); err != nil {
+		if _, err := e.runCmdOutput(ctx, engineName, awsCLIArgs("s3api", "head-bucket", "--bucket", bucket)...); err != nil {
 			if err := awsCLI(nil, "s3api", "create-bucket", "--bucket", bucket); err != nil {
 				return fmt.Errorf("while creating bucket %s in rustfs: %w", bucket, err)
 			}
@@ -706,7 +715,7 @@ func (e *Env) stageMicroVMAssetsToRustfs(ctx context.Context, bucket string, dig
 
 	prefixURL := fmt.Sprintf("s3://%s/%s/", bucket, microvmAssetsPrefix)
 	// s3 ls exits non-zero when the prefix has no objects yet; cp surfaces real errors.
-	lsOut, _ := e.runCmdOutput(ctx, "docker", awsCLIArgs("s3", "ls", "--recursive", prefixURL)...)
+	lsOut, _ := e.runCmdOutput(ctx, engineName, awsCLIArgs("s3", "ls", "--recursive", prefixURL)...)
 	existing := fieldsSet(lsOut)
 
 	log.Infof(">> Uploading assets to %s via %s (netns of %s)...", prefixURL, endpoint, node)

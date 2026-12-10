@@ -33,6 +33,9 @@ export KIND_CLUSTER_NAME="${KIND_CLUSTER_NAME:-kind}"
 # Local registry hack/create-kind-cluster.sh starts; ko pushes images here.
 export KIND_REGISTRY_PORT="${KIND_REGISTRY_PORT:-5001}"
 export KO_DOCKER_REPO="${KO_DOCKER_REPO:-localhost:${KIND_REGISTRY_PORT}}"
+# Container engine for the kind nodes, the registry and ate-setup's own
+# container calls: docker (default) or podman.
+# export ATE_CONTAINER_ENGINE=podman
 # IP family of the kind cluster: ipv4, dual or ipv6.
 # export IP_FAMILY=ipv4
 

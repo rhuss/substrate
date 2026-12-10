@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"k8s.io/client-go/tools/clientcmd"
+
+	"go.ate.dev/substrate/cmd/ate-setup/internal/engine"
 )
 
 // CheckKindCluster checks local deployment prerequisites without creating or
@@ -30,12 +32,20 @@ import (
 func (c *Config) CheckKindCluster(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, "docker", "info").CombinedOutput()
+	engineName, err := engine.Name()
+	if err != nil {
+		return err
+	}
+	display, hint := "Docker", " (to use Podman, set ATE_CONTAINER_ENGINE=podman)"
+	if engineName == "podman" {
+		display, hint = "Podman", ""
+	}
+	output, err := exec.CommandContext(ctx, engineName, "info").CombinedOutput()
 	if err != nil {
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
-		return fmt.Errorf("cannot access Docker; start Docker and check `docker info` before deploying to Kind: %w\n%s", err, strings.TrimSpace(string(output)))
+		return fmt.Errorf("cannot access %s; start %s and check `%s info` before deploying to Kind%s: %w\n%s", display, display, engineName, hint, err, strings.TrimSpace(string(output)))
 	}
 
 	rules := clientcmd.NewDefaultClientConfigLoadingRules()

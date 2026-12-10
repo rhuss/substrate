@@ -409,3 +409,20 @@ func TestTheHostpathProxyIsNotPrivileged(t *testing.T) {
 		t.Fatal("csi-hostpath-testing.yaml no longer holds a proxy StatefulSet")
 	}
 }
+
+// The Kind node is a container of whichever engine created the cluster, so the
+// running check has to ask that engine.
+func TestContainerRunningUsesEngine(t *testing.T) {
+	bin := t.TempDir()
+	script := "#!/bin/sh\necho kind-control-plane\n"
+	if err := os.WriteFile(filepath.Join(bin, "podman"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	if !containerRunning("podman", "kind-control-plane") {
+		t.Errorf("containerRunning(podman) = false, want true from the podman listing")
+	}
+	if containerRunning("docker", "kind-control-plane") {
+		t.Errorf("containerRunning(docker) = true without a docker binary, want false")
+	}
+}

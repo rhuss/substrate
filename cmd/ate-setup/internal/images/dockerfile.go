@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +28,8 @@ import (
 	"time"
 
 	"sigs.k8s.io/yaml"
+
+	"go.ate.dev/substrate/cmd/ate-setup/internal/engine"
 )
 
 // dockerfilePlatforms is the buildx --platform value, chosen the way ko
@@ -91,6 +94,47 @@ func pushedDigest(metadata []byte) (string, error) {
 	return parsed.Digest, nil
 }
 
+// podmanBuildCommands returns the two podman commands that stand in for
+// dockerBuildArgs: build a manifest list for platforms, then push it as tag and
+// write the pushed digest to digestFile. extraFlags go before the context.
+//
+// Docker treats a loopback registry such as the Kind registry as plain HTTP by
+// default; Podman does not, so a push to one skips TLS verification.
+func podmanBuildCommands(platforms string, extraFlags []string, tag, digestFile, contextPath string) [][]string {
+	build := []string{"build", "--platform=" + platforms, "--manifest", tag}
+	build = append(build, extraFlags...)
+	build = append(build, contextPath)
+	push := []string{"manifest", "push"}
+	if loopbackRegistry(tag) {
+		push = append(push, "--tls-verify=false")
+	}
+	push = append(push, "--digestfile", digestFile, tag, "docker://"+tag)
+	return [][]string{build, push}
+}
+
+// loopbackRegistry reports whether ref names a registry on localhost or
+// 127.0.0.1.
+func loopbackRegistry(ref string) bool {
+	host, _, found := strings.Cut(ref, "/")
+	if !found {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return host == "localhost" || host == "127.0.0.1"
+}
+
+// podmanPushedDigest returns the digest podman pushed, from the file written by
+// --digestfile.
+func podmanPushedDigest(file []byte) (string, error) {
+	digest := strings.TrimSpace(string(file))
+	if !strings.HasPrefix(digest, "sha256:") {
+		return "", fmt.Errorf("the podman digest file holds %q, not a sha256 digest", digest)
+	}
+	return digest, nil
+}
+
 // BuildDockerfileImage builds a Dockerfile-based image from contextPath, pushes
 // it to dockerRepo/<imageName>, and returns the digest-pinned reference.
 // extraFlags are passed to docker buildx build, e.g. --cache-from/--cache-to.
@@ -112,6 +156,10 @@ func PublishDockerfileImage(ctx context.Context, rootDir, dockerRepo, imageName,
 	if err != nil {
 		return "", err
 	}
+	engineName, err := engine.Name()
+	if err != nil {
+		return "", err
+	}
 	metadata, err := os.CreateTemp("", "buildx-metadata-*.json")
 	if err != nil {
 		return "", err
@@ -121,23 +169,34 @@ func PublishDockerfileImage(ctx context.Context, rootDir, dockerRepo, imageName,
 	}
 	defer os.Remove(metadata.Name())
 
-	build := exec.CommandContext(ctx, "docker",
-		dockerBuildArgs(platforms, extraFlags, stageTag, metadata.Name(), contextPath)...)
-	build.Dir = rootDir
-	// The shell version sent build output to stderr so it could capture the
-	// image reference on stdout; keeping that split makes the two behave the
-	// same under CI log capture.
-	build.Stdout = os.Stderr
-	build.Stderr = os.Stderr
-	if err := build.Run(); err != nil {
-		return "", fmt.Errorf("while building the %s image: %w", imageName, err)
+	commands := [][]string{dockerBuildArgs(platforms, extraFlags, stageTag, metadata.Name(), contextPath)}
+	readDigest := pushedDigest
+	if engineName == "podman" {
+		// podman build --manifest adds to an existing manifest list, so a
+		// reused tag would push the old image beside the new one. Start from an
+		// empty list; the removal fails harmlessly when there is none.
+		_ = exec.CommandContext(ctx, "podman", "manifest", "rm", stageTag).Run()
+		commands = podmanBuildCommands(platforms, extraFlags, stageTag, metadata.Name(), contextPath)
+		readDigest = podmanPushedDigest
+	}
+	for _, args := range commands {
+		build := exec.CommandContext(ctx, engineName, args...)
+		build.Dir = rootDir
+		// The shell version sent build output to stderr so it could capture the
+		// image reference on stdout; keeping that split makes the two behave the
+		// same under CI log capture.
+		build.Stdout = os.Stderr
+		build.Stderr = os.Stderr
+		if err := build.Run(); err != nil {
+			return "", fmt.Errorf("while building the %s image: %w", imageName, err)
+		}
 	}
 
 	raw, err := os.ReadFile(metadata.Name())
 	if err != nil {
 		return "", err
 	}
-	digest, err := pushedDigest(raw)
+	digest, err := readDigest(raw)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", stageTag, err)
 	}

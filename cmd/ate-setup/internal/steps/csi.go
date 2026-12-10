@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/yaml"
 
+	"go.ate.dev/substrate/cmd/ate-setup/internal/engine"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/kube"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/kustomize"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/log"
@@ -580,18 +581,25 @@ func (e *Env) kindNodeName(ctx context.Context) (string, error) {
 // survive.
 func cleanupKindWorkerDir(node string) {
 	log.Infof("Cleaning up CSI directories on the Kind node...")
-	if !dockerContainerRunning(node) {
+	engineName, err := engine.Name()
+	if err != nil {
+		log.Warnf("Skipping directory cleanup: %v", err)
+		return
+	}
+	if !containerRunning(engineName, node) {
 		log.Warnf("Kind node %s is not running. Skipping directory cleanup.", node)
 		return
 	}
 
 	unmount := fmt.Sprintf(`for mnt in $(mount | grep %s | awk '{print $3}'); do umount -f "${mnt}" || true; done`, workerHostDir)
-	runQuiet("docker", "exec", node, "sh", "-c", unmount)
-	runQuiet("docker", "exec", node, "sh", "-c", "rm -rf "+workerHostDir+"/*")
+	runQuiet(engineName, "exec", node, "sh", "-c", unmount)
+	runQuiet(engineName, "exec", node, "sh", "-c", "rm -rf "+workerHostDir+"/*")
 }
 
-func dockerContainerRunning(name string) bool {
-	out, err := exec.Command("docker", "ps", "--filter", "name="+name, "--format", "{{.Names}}").Output()
+// containerRunning reports whether engineName (docker or podman) lists a
+// running container called name.
+func containerRunning(engineName, name string) bool {
+	out, err := exec.Command(engineName, "ps", "--filter", "name="+name, "--format", "{{.Names}}").Output()
 	if err != nil {
 		return false
 	}

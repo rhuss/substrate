@@ -134,7 +134,7 @@ var Registry = []Setting{
 		// where it is used.
 		Key: "docker.buildFlags", Env: "DOCKER_BUILD_FLAGS", Flag: "docker-build-flags",
 		Kind:  KindString,
-		Usage: "Extra docker buildx build flags for the images ko cannot build, whitespace-separated",
+		Usage: "Extra docker buildx build (or podman build) flags for the images ko cannot build, whitespace-separated",
 	},
 	{
 		Key: "images.repo", Env: "ATE_IMAGE_REPO", Flag: "image-repo", Kind: KindString,

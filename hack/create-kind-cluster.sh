@@ -33,6 +33,8 @@ if [[ $# -gt 0 ]]; then
       echo "  KIND_CLUSTER_NAME      Name of the cluster to create (default: kind)."
       echo "  IP_FAMILY              Address families for pods and Services: ipv4, ipv6 or dual (default: ipv4)."
       echo "  ATE_KIND_RESERVED_CPU  CPU reserved for the kubelet and the system on each node (default: none)."
+      echo "  ATE_CONTAINER_ENGINE   Container engine for the nodes and the registry: docker or podman (default: docker)."
+      echo "  KIND_API_SERVER_PORT   Fixed host port for the API server, e.g. to forward it out of a VM (default: random)."
       exit 0
       ;;
   esac
@@ -50,25 +52,50 @@ case "${IP_FAMILY}" in
     ;;
 esac
 
+# shellcheck source=hack/util/container-engine.sh
+source "${ROOT}/hack/util/container-engine.sh"
+
+# kind_network_ipv6 prints whether the 'kind' network has IPv6 enabled; the two
+# engines name the inspect field differently.
+kind_network_ipv6() {
+  if [[ "${container_engine}" == "podman" ]]; then
+    podman network inspect kind --format '{{.IPv6Enabled}}'
+  else
+    docker network inspect kind --format '{{.EnableIPv6}}'
+  fi
+}
+
+# A fixed API server port lets a VM-hosted engine whose published ports are not
+# forwarded to the host automatically (rootful Podman in Lima) be reached
+# through a forward set up once for that port.
+api_server_port_line=""
+if [[ -n "${KIND_API_SERVER_PORT:-}" ]]; then
+  if ! [[ "${KIND_API_SERVER_PORT}" =~ ^[0-9]+$ ]]; then
+    echo "error: KIND_API_SERVER_PORT must be a port number (got '${KIND_API_SERVER_PORT}')" >&2
+    exit 1
+  fi
+  api_server_port_line="  apiServerPort: ${KIND_API_SERVER_PORT}"
+fi
+
 mkdir -p "${ROOT}/bin"
 
 # 1. Create registry container unless it already exists
-echo "Setting up local docker registry '${reg_name}' on port ${reg_port}..."
-if [ "$(docker inspect -f '{{.State.Running}}' "${reg_name}" 2>/dev/null || true)" == "true" ]; then
-  if ! docker port "${reg_name}" | grep -q "${reg_port}"; then
+echo "Setting up local ${container_engine} registry '${reg_name}' on port ${reg_port}..."
+if [ "$("${container_engine}" inspect -f '{{.State.Running}}' "${reg_name}" 2>/dev/null || true)" == "true" ]; then
+  if ! "${container_engine}" port "${reg_name}" | grep -q "${reg_port}"; then
     echo "Registry exists but is not mapped to port ${reg_port}. Recreating..."
-    docker rm -f "${reg_name}"
+    "${container_engine}" rm -f "${reg_name}"
   fi
 fi
 
-if [ "$(docker inspect -f '{{.State.Running}}' "${reg_name}" 2>/dev/null || true)" != "true" ]; then
-  docker run \
+if [ "$("${container_engine}" inspect -f '{{.State.Running}}' "${reg_name}" 2>/dev/null || true)" != "true" ]; then
+  "${container_engine}" run \
     -d --restart=always \
     --label created-by=agent-substrate \
     -p "127.0.0.1:${reg_port}:5000" \
     -p "[::1]:${reg_port}:5000" \
     --network bridge --name "${reg_name}" \
-    registry:3
+    docker.io/library/registry:3
 fi
 
 # 2. Create kind configuration with containerdConfigPatches and feature gates.
@@ -77,9 +104,9 @@ fi
 # provider VM on macOS (Lima/Colima/Docker Desktop), the host itself on Linux —
 # and only wire up micro-VM (kata + cloud-hypervisor) support when present.
 # Without KVM the cluster still works for gVisor.
-echo "Probing for /dev/kvm in the Docker environment..."
+echo "Probing for /dev/kvm in the ${container_engine} environment..."
 HAS_KVM=0
-if docker run --rm --device /dev/kvm busybox true >/dev/null 2>&1; then
+if "${container_engine}" run --rm --device /dev/kvm docker.io/library/busybox true >/dev/null 2>&1; then
   HAS_KVM=1
   echo "/dev/kvm found: micro-VM (kata + cloud-hypervisor) support will be enabled."
 else
@@ -114,6 +141,7 @@ runtimeConfig:
   "certificates.k8s.io/v1beta1": "true"
 networking:
   ipFamily: ${IP_FAMILY}
+${api_server_port_line}
 # The install pulls ~570MB of third-party images (postgres, prometheus, the otel
 # collector, rustfs, envoy, jaeger) onto this one node. kubelet serializes image
 # pulls by default, so they queue behind one another and whichever workload draws
@@ -139,13 +167,13 @@ EOF
 fi
 
 echo "Deleting existing kind cluster '${KIND_CLUSTER_NAME}' if it exists..."
-if docker inspect "${dns_proxy_name}" >/dev/null 2>&1; then
-  dns_proxy_created_by="$(docker inspect --format '{{index .Config.Labels "created-by"}}' "${dns_proxy_name}" 2>/dev/null)"
+if "${container_engine}" inspect "${dns_proxy_name}" >/dev/null 2>&1; then
+  dns_proxy_created_by="$("${container_engine}" inspect --format '{{index .Config.Labels "created-by"}}' "${dns_proxy_name}" 2>/dev/null)"
   if [[ "${dns_proxy_created_by}" != "agent-substrate" ]]; then
     echo "Container '${dns_proxy_name}' already exists and was not created by this project." >&2
     exit 1
   fi
-  docker rm -f "${dns_proxy_name}" >/dev/null
+  "${container_engine}" rm -f "${dns_proxy_name}" >/dev/null
 fi
 "${ROOT}"/hack/kind.sh delete cluster --name "${KIND_CLUSTER_NAME}" || true
 
@@ -153,13 +181,13 @@ fi
 # drop it, so a v4-only one (older kind, or a daemon with IPv6 off) leaves nodes
 # without a v6 address — surfacing much later as pods stuck at ContainerCreating.
 if [[ "${IP_FAMILY}" != "ipv4" &&
-      "$(docker network inspect kind --format '{{.EnableIPv6}}' 2>/dev/null || echo absent)" == "false" ]]; then
+      "$(kind_network_ipv6 2>/dev/null || echo absent)" == "false" ]]; then
   echo "The 'kind' Docker network exists without IPv6; recreating it..."
-  docker network disconnect kind "${reg_name}" 2>/dev/null || true
-  if ! docker network rm kind >/dev/null; then
+  "${container_engine}" network disconnect kind "${reg_name}" 2>/dev/null || true
+  if ! "${container_engine}" network rm kind >/dev/null; then
     echo "error: could not remove the 'kind' Docker network. Something else is still" >&2
     echo "       attached to it; disconnect it and re-run:" >&2
-    echo "         docker network inspect kind --format '{{json .Containers}}'" >&2
+    echo "         ${container_engine} network inspect kind --format '{{json .Containers}}'" >&2
     exit 1
   fi
 fi
@@ -169,7 +197,7 @@ echo "Creating kind cluster '${KIND_CLUSTER_NAME}'..."
 
 # A daemon with IPv6 off hands kind a v4-only network whatever it asked for.
 if [[ "${IP_FAMILY}" != "ipv4" &&
-      "$(docker network inspect kind --format '{{.EnableIPv6}}')" != "true" ]]; then
+      "$(kind_network_ipv6)" != "true" ]]; then
   echo "error: the 'kind' Docker network has no IPv6, so the nodes have no v6 address." >&2
   echo "       Enable IPv6 in the Docker daemon and re-run. On Linux, add to" >&2
   echo "       /etc/docker/daemon.json and restart dockerd:" >&2
@@ -209,8 +237,8 @@ for node in $("${ROOT}"/hack/kind.sh get nodes --name "${KIND_CLUSTER_NAME}"); d
   # Unconditional: nodes of either family carry the other's addresses on the
   # Docker bridge, and a proxy sysctl is inert without proxy entries. -e skips
   # proxy_ndp on a kernel built without IPv6 instead of failing an ipv4 run.
-  docker exec "${node}" sysctl net.ipv4.conf.all.proxy_arp=1
-  docker exec "${node}" sysctl -e net.ipv6.conf.all.proxy_ndp=1
+  "${container_engine}" exec "${node}" sysctl net.ipv4.conf.all.proxy_arp=1
+  "${container_engine}" exec "${node}" sysctl -e net.ipv6.conf.all.proxy_ndp=1
 done
 
 # 2.6 When KVM is available: make /dev/kvm usable inside the node. Micro-VM
@@ -219,7 +247,7 @@ done
 if [ "${HAS_KVM}" = "1" ]; then
   echo "Preparing kind nodes for micro-VM (kata + cloud-hypervisor) runtime..."
   for node in $("${ROOT}"/hack/kind.sh get nodes --name "${KIND_CLUSTER_NAME}"); do
-    docker exec "${node}" chmod 666 /dev/kvm
+    "${container_engine}" exec "${node}" chmod 666 /dev/kvm
   done
 fi
 
@@ -227,16 +255,16 @@ fi
 echo "Adding registry config to kind nodes..."
 REGISTRY_DIR="/etc/containerd/certs.d/localhost:${reg_port}"
 for node in $("${ROOT}"/hack/kind.sh get nodes --name "${KIND_CLUSTER_NAME}"); do
-  docker exec "${node}" mkdir -p "${REGISTRY_DIR}"
-  cat <<EOF | docker exec -i "${node}" cp /dev/stdin "${REGISTRY_DIR}/hosts.toml"
+  "${container_engine}" exec "${node}" mkdir -p "${REGISTRY_DIR}"
+  cat <<EOF | "${container_engine}" exec -i "${node}" cp /dev/stdin "${REGISTRY_DIR}/hosts.toml"
 [host."http://${reg_name}:5000"]
 EOF
 done
 
 # 4. Connect the registry to the cluster network if not already connected
 echo "Connecting local registry to cluster network..."
-if [ "$(docker inspect -f='{{json .NetworkSettings.Networks.kind}}' "${reg_name}")" = "null" ]; then
-  docker network connect "kind" "${reg_name}"
+if [ "$("${container_engine}" inspect -f='{{json .NetworkSettings.Networks.kind}}' "${reg_name}")" = "null" ]; then
+  "${container_engine}" network connect "kind" "${reg_name}"
 fi
 
 if [[ "${IP_FAMILY}" == "ipv6" ]]; then
@@ -247,15 +275,15 @@ if [[ "${IP_FAMILY}" == "ipv6" ]]; then
     forward . /etc/resolv.conf
 }
 EOF
-  docker create --restart=always \
+  "${container_engine}" create --restart=always \
     --label created-by=agent-substrate \
     --network kind --name "${dns_proxy_name}" \
     registry.k8s.io/coredns/coredns:v1.13.1@sha256:9b9128672209474da07c91439bf15ed704ae05ad918dd6454e5b6ae14e35fee6 \
     -conf /Corefile >/dev/null
-  docker cp "${ROOT}/bin/kind-dns-proxy.Corefile" "${dns_proxy_name}:/Corefile"
-  docker start "${dns_proxy_name}" >/dev/null
-  dns_proxy_ip="$(docker inspect -f '{{(index .NetworkSettings.Networks "kind").GlobalIPv6Address}}' "${dns_proxy_name}")"
-  registry_ip="$(docker inspect -f '{{(index .NetworkSettings.Networks "kind").GlobalIPv6Address}}' "${reg_name}")"
+  "${container_engine}" cp "${ROOT}/bin/kind-dns-proxy.Corefile" "${dns_proxy_name}:/Corefile"
+  "${container_engine}" start "${dns_proxy_name}" >/dev/null
+  dns_proxy_ip="$("${container_engine}" inspect -f '{{(index .NetworkSettings.Networks "kind").GlobalIPv6Address}}' "${dns_proxy_name}")"
+  registry_ip="$("${container_engine}" inspect -f '{{(index .NetworkSettings.Networks "kind").GlobalIPv6Address}}' "${reg_name}")"
   corefile="$(kubectl --context="${KUBECTL_CONTEXT}" -n kube-system get configmap coredns -o go-template='{{index .data "Corefile"}}')"
   corefile="${corefile/\/etc\/resolv.conf/[${dns_proxy_ip}]:53}"
   hosts=$'    hosts {\n        '"${registry_ip} ${reg_name}"$'\n        fallthrough\n    }\n'

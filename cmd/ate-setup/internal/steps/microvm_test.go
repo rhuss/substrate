@@ -679,7 +679,18 @@ func TestStageMicroVMAssetsToGCS(t *testing.T) {
 	}
 }
 
+// The S3 client runs with the selected engine, so each engine gets its own stub
+// and the test runs the same whatever ATE_CONTAINER_ENGINE the caller exported.
 func TestStageMicroVMAssetsToRustfs(t *testing.T) {
+	for _, engineName := range []string{"docker", "podman"} {
+		t.Run(engineName, func(t *testing.T) {
+			t.Setenv("ATE_CONTAINER_ENGINE", engineName)
+			testStageMicroVMAssetsToRustfs(t, engineName)
+		})
+	}
+}
+
+func testStageMicroVMAssetsToRustfs(t *testing.T, engineName string) {
 	silenceStepLog(t)
 
 	tmplPath := filepath.Join(repoRoot(t), microvmSandboxConfigTemplate)
@@ -693,7 +704,7 @@ func TestStageMicroVMAssetsToRustfs(t *testing.T) {
 	callsFile := filepath.Join(t.TempDir(), "docker-calls.txt")
 	existingKey := microvmAssetsPrefix + "/" + runtime.GOARCH + "/" + digests[runtime.GOARCH]["vmlinux"]
 	script := "#!/bin/sh\necho \"$*\" >> " + callsFile + "\ncase \"$*\" in\n  *\"s3 ls --recursive\"*)\n    echo \"2026-10-28 00:00:00 123 " + existingKey + "\"\n    ;;\nesac\n"
-	if err := os.WriteFile(filepath.Join(binDir, "docker"), []byte(script), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, engineName), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -813,12 +824,20 @@ func TestCheckMicroVMDepsRequiresStageTool(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 
 	t.Run("Kind requires docker", func(t *testing.T) {
+		t.Setenv("ATE_CONTAINER_ENGINE", "")
 		env := &Env{Cfg: &config.Config{Kind: true}}
 		if _, err := env.checkMicroVMDeps(); err == nil || !strings.Contains(err.Error(), "docker") {
 			t.Fatalf("checkMicroVMDeps() on Kind without docker = %v, want docker error", err)
 		}
 	})
 
+	t.Run("Kind with podman requires podman", func(t *testing.T) {
+		t.Setenv("ATE_CONTAINER_ENGINE", "podman")
+		env := &Env{Cfg: &config.Config{Kind: true}}
+		if _, err := env.checkMicroVMDeps(); err == nil || !strings.Contains(err.Error(), "'podman'") {
+			t.Fatalf("checkMicroVMDeps() on Kind with podman but no podman = %v, want podman error", err)
+		}
+	})
 	t.Run("Non-Kind requires gcloud", func(t *testing.T) {
 		env := &Env{Cfg: &config.Config{Kind: false, BucketName: "test-bucket"}}
 		if _, err := env.checkMicroVMDeps(); err == nil || !strings.Contains(err.Error(), "gcloud") {
@@ -900,5 +919,14 @@ func TestMicroVMDepsStepsAreSeparableFromContext(t *testing.T) {
 	}
 	if err := env.applyMicroVMSandboxConfig(ctx, &microVMPrepared{}); err == nil {
 		t.Error("applyMicroVMSandboxConfig() with a cancelled context = nil, want an error")
+	}
+}
+
+// ate-setup runs the S3 client with the selected engine, and Podman enforces
+// short-name resolution without a TTY, so the image names its registry.
+func TestRustfsAWSCLIImageIsFullyQualified(t *testing.T) {
+	host, _, found := strings.Cut(rustfsAWSCLIImage, "/")
+	if !found || !strings.Contains(host, ".") {
+		t.Errorf("rustfsAWSCLIImage = %q, want a registry host such as docker.io", rustfsAWSCLIImage)
 	}
 }
